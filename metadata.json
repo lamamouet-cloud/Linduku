@@ -1,0 +1,6 @@
+{
+  "name": "lindufuku",
+  "description": "Jeu de devinettes phonétiques multilingues (Français, Anglais, Camfranglais, Nouchi) avec gains virtuels et retraits Mobile Money simulés.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
