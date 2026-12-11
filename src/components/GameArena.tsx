@@ -6,7 +6,6 @@ import {
   Coins,
   HelpCircle,
   Lightbulb,
-  Palette,
   RefreshCw,
   ShieldAlert,
   Volume2,
@@ -21,7 +20,7 @@ import {
   LANGUAGES,
   STAGE_RULES,
 } from '../data/riddles';
-import { THEME_LIST, ThemeConfig } from '../data/themes';
+import { ThemeConfig } from '../data/themes';
 import {
   Difficulty,
   FinancialConfig,
@@ -148,11 +147,10 @@ export function GameArena({
   const stakeExceedsBalance = parsedInputStake > user.availableFcfa;
   const stakeInvalid = stakeTooLow || stakeExceedsBalance || trimmedStake === '';
 
-  const stagesForDiff = STAGE_RULES[selectedDifficulty] ?? STAGE_RULES.Mixte;
   const activeStageRule =
-    stagesForDiff.find((s) => s.stage === selectedStage) ?? stagesForDiff[0];
+    STAGE_RULES.find((s) => s.stage === selectedStage) ?? STAGE_RULES[0];
   const previewPotentialWin =
-    stakeFcfa > 0 ? Math.round(stakeFcfa * activeStageRule.multiplier) : 0;
+    stakeFcfa > 0 ? Math.round(stakeFcfa * 1.5) : 0;
 
   const handleRevealLanguageHint = () => {
     if (revealedLanguage || submittedRecord || !currentRiddle) return;
@@ -274,24 +272,6 @@ export function GameArena({
             theme={theme}
             apkDownloadUrl={config.apkDownloadUrl}
           />
-          <div className="flex items-center gap-1.5">
-            <Palette className="w-4 h-4 opacity-75 shrink-0" aria-hidden="true" />
-            <label htmlFor="workspace-theme-select" className="sr-only">
-              Changer le thème visuel
-            </label>
-            <select
-              id="workspace-theme-select"
-              value={theme.id}
-              onChange={(e) => onChangeTheme(e.target.value as ThemeId)}
-              className={`text-xs sm:text-sm font-medium rounded-lg border px-2.5 py-2 min-h-[40px] cursor-pointer focus:outline-none focus:ring-2 ${theme.inputClass}`}
-            >
-              {THEME_LIST.map((item) => (
-                <option key={item.id} value={item.id}>
-                  {item.name}
-                </option>
-              ))}
-            </select>
-          </div>
 
           <button
             type="button"
@@ -475,7 +455,7 @@ export function GameArena({
                   3. Étape du niveau
                 </span>
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                  {stagesForDiff.map((st) => (
+                  {STAGE_RULES.map((st) => (
                     <button
                       key={st.stage}
                       type="button"
@@ -569,6 +549,13 @@ export function GameArena({
                       Recharger
                     </button>
                   </div>
+                )}
+                {parsedInputStake > 0 && !config.regulatoryValidated && (
+                  <p className="text-xs text-amber-600 dark:text-amber-400 font-medium">
+                    Les mises en argent réel nécessitent la validation
+                    réglementaire dans l’espace Administrateur. Vous pouvez
+                    jouer immédiatement en mode gratuit (0 FCFA).
+                  </p>
                 )}
               </div>
 

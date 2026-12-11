@@ -6,22 +6,23 @@ export function isOperatorApiConfigured(
 ): boolean {
   switch (operator) {
     case 'Wave':
-      return Boolean(process.env.WAVE_API_KEY);
+      return Boolean(process.env.WAVE_API_KEY?.trim());
     case 'Orange Money':
       return Boolean(
-        process.env.ORANGE_MONEY_CLIENT_ID &&
-          process.env.ORANGE_MONEY_CLIENT_SECRET &&
-          process.env.ORANGE_MONEY_MERCHANT_KEY
+        process.env.ORANGE_MONEY_CLIENT_ID?.trim() &&
+          process.env.ORANGE_MONEY_CLIENT_SECRET?.trim() &&
+          process.env.ORANGE_MONEY_MERCHANT_KEY?.trim()
       );
     case 'MTN Mobile Money':
       return Boolean(
-        process.env.MTN_MOMO_API_USER &&
-          process.env.MTN_MOMO_API_KEY &&
-          process.env.MTN_MOMO_SUBSCRIPTION_KEY
+        process.env.MTN_MOMO_API_USER?.trim() &&
+          process.env.MTN_MOMO_API_KEY?.trim() &&
+          process.env.MTN_MOMO_SUBSCRIPTION_KEY?.trim()
       );
     case 'Moov Money':
       return Boolean(
-        process.env.MOOV_MONEY_API_KEY && process.env.MOOV_MONEY_MERCHANT_ID
+        process.env.MOOV_MONEY_API_KEY?.trim() &&
+          process.env.MOOV_MONEY_MERCHANT_ID?.trim()
       );
     default:
       return false;
@@ -60,7 +61,10 @@ export async function initiateOperatorDeposit(params: {
     };
   }
 
-  if (params.operator === 'Orange Money' && !isOperatorApiConfigured('Orange Money')) {
+  if (
+    params.operator === 'Orange Money' &&
+    !isOperatorApiConfigured('Orange Money')
+  ) {
     return {
       mode: 'MERCHANT_LINK',
       providerTxId: null,
@@ -96,7 +100,9 @@ export async function initiateOperatorDeposit(params: {
 
     if (!response.ok) {
       const text = await response.text();
-      throw new Error(`Erreur API Wave (${response.status}): ${text.slice(0, 180)}`);
+      throw new Error(
+        `Erreur API Wave (${response.status}): ${text.slice(0, 180)}`
+      );
     }
 
     const data = (await response.json()) as {
@@ -110,6 +116,73 @@ export async function initiateOperatorDeposit(params: {
       checkoutUrl: data.wave_launch_url ?? OFFICIAL_WAVE_PAYMENT_URL,
       message:
         'Session de paiement Wave créée. Valide le paiement dans ton application Wave pour créditer ton compte.',
+    };
+  }
+
+  if (params.operator === 'Orange Money') {
+    const tokenRes = await fetch('https://api.orange.com/oauth/v3/token', {
+      method: 'POST',
+      headers: {
+        Authorization: `Basic ${Buffer.from(
+          `${process.env.ORANGE_MONEY_CLIENT_ID}:${process.env.ORANGE_MONEY_CLIENT_SECRET}`
+        ).toString('base64')}`,
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: 'grant_type=client_credentials',
+    });
+
+    if (!tokenRes.ok) {
+      const txt = await tokenRes.text();
+      throw new Error(
+        `Erreur authentification Orange Money (${tokenRes.status}): ${txt.slice(0, 160)}`
+      );
+    }
+    const tokenPayload = (await tokenRes.json()) as { access_token?: string };
+    if (!tokenPayload.access_token) {
+      throw new Error('Jeton OAuth Orange Money absent dans la réponse.');
+    }
+
+    const wpRes = await fetch(
+      'https://api.orange.com/orange-money-webpay/ci/v1/webpayment',
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${tokenPayload.access_token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          merchant_key: process.env.ORANGE_MONEY_MERCHANT_KEY,
+          currency: 'XOF',
+          order_id: params.reference,
+          amount: params.amountFcfa,
+          return_url: `${params.appUrl}/?deposit=pending&ref=${encodeURIComponent(params.reference)}`,
+          cancel_url: `${params.appUrl}/?deposit=cancelled&ref=${encodeURIComponent(params.reference)}`,
+          notif_url: `${params.appUrl}/api/webhooks/mobile-money/orange_money`,
+          lang: 'fr',
+          reference: params.reference,
+        }),
+      }
+    );
+
+    if (!wpRes.ok) {
+      const txt = await wpRes.text();
+      throw new Error(
+        `Erreur WebPayment Orange Money (${wpRes.status}): ${txt.slice(0, 160)}`
+      );
+    }
+
+    const wpData = (await wpRes.json()) as {
+      pay_token?: string;
+      payment_url?: string;
+    };
+
+    return {
+      mode: 'LIVE_API',
+      providerTxId: wpData.pay_token ?? null,
+      checkoutUrl: wpData.payment_url ?? null,
+      message: wpData.payment_url
+        ? 'Session Orange Money créée. Finalisez le paiement puis patientez la confirmation serveur.'
+        : `Session Orange Money initialisée (${params.reference}).`,
     };
   }
 
@@ -128,7 +201,9 @@ export async function initiateOperatorDeposit(params: {
       },
     });
     if (!tokenRes.ok) {
-      throw new Error(`Erreur authentification MTN MoMo (${tokenRes.status}).`);
+      throw new Error(
+        `Erreur authentification MTN MoMo (${tokenRes.status}).`
+      );
     }
     const tokenData = (await tokenRes.json()) as { access_token: string };
     const xRefId = crypto.randomUUID();
@@ -168,12 +243,12 @@ export async function initiateOperatorDeposit(params: {
     };
   }
 
-  // Orange Money / Moov Money merchant endpoints
+  // Moov Money : ne prétend jamais LIVE_API sans appel réel réussi
   return {
-    mode: 'LIVE_API',
+    mode: 'OPERATOR_PENDING_CONFIG',
     providerTxId: null,
     checkoutUrl: null,
-    message: `Demande ${params.operator} transmise avec la référence ${params.reference}. En attente de confirmation opérateur.`,
+    message: `Demande ${params.operator} enregistrée (${params.reference}). Effectuez le règlement via USSD *155# puis soumettez la référence opérateur pour vérification réelle.`,
   };
 }
 
@@ -185,7 +260,8 @@ export interface ProviderPayoutResult {
 
 /**
  * Transmet un décaissement réel à l'opérateur Mobile Money uniquement si ses clés
- * serveur sont configurées. Ne passe jamais en RETRAIT_EFFECTUE sans confirmation webhook/API.
+ * serveur sont configurées et que la passerelle API accepte la requête.
+ * Ne passe jamais en RETRAIT_EFFECTUE sans confirmation webhook/API ou validation admin avec référence réelle.
  */
 export async function dispatchOperatorPayout(params: {
   operator: MobileMoneyProvider;
@@ -198,7 +274,7 @@ export async function dispatchOperatorPayout(params: {
     return {
       dispatched: false,
       providerTxId: null,
-      statusMessage: `Clés API ${params.operator} non configurées : retrait maintenu en attente de traitement.`,
+      statusMessage: `Clés API ${params.operator} non configurées : retrait maintenu en attente de traitement manuel vérifié.`,
     };
   }
 
@@ -220,20 +296,77 @@ export async function dispatchOperatorPayout(params: {
     });
     if (!res.ok) {
       const txt = await res.text();
-      throw new Error(`Erreur transfert Wave (${res.status}): ${txt.slice(0, 160)}`);
+      throw new Error(
+        `Erreur transfert Wave (${res.status}): ${txt.slice(0, 160)}`
+      );
     }
     const payload = (await res.json()) as { id?: string };
     return {
       dispatched: true,
       providerTxId: payload.id ?? null,
-      statusMessage: 'Ordre de transfert envoyé à Wave. En attente de confirmation finale.',
+      statusMessage:
+        'Ordre de transfert envoyé à Wave. En attente de confirmation finale.',
     };
   }
 
+  if (params.operator === 'MTN Mobile Money') {
+    const baseUrl =
+      process.env.MTN_MOMO_ENV === 'production'
+        ? 'https://proxy.momoapi.mtn.com'
+        : 'https://sandbox.momodeveloper.mtn.com';
+    const tokenRes = await fetch(`${baseUrl}/disbursement/token/`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Basic ${Buffer.from(
+          `${process.env.MTN_MOMO_API_USER}:${process.env.MTN_MOMO_API_KEY}`
+        ).toString('base64')}`,
+        'Ocp-Apim-Subscription-Key': process.env.MTN_MOMO_SUBSCRIPTION_KEY!,
+      },
+    });
+    if (!tokenRes.ok) {
+      throw new Error(
+        `Erreur token décaissement MTN MoMo (${tokenRes.status}).`
+      );
+    }
+    const tokenData = (await tokenRes.json()) as { access_token: string };
+    const xRefId = crypto.randomUUID();
+    const trRes = await fetch(`${baseUrl}/disbursement/v1_0/transfer`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${tokenData.access_token}`,
+        'X-Reference-Id': xRefId,
+        'X-Target-Environment': process.env.MTN_MOMO_ENV || 'sandbox',
+        'Ocp-Apim-Subscription-Key': process.env.MTN_MOMO_SUBSCRIPTION_KEY!,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        amount: String(params.amountFcfa),
+        currency: 'XOF',
+        externalId: params.reference,
+        payee: {
+          partyIdType: 'MSISDN',
+          partyId: params.phoneNumber.replace(/\D/g, ''),
+        },
+        payerMessage: `Retrait INDUFUKU ${params.reference}`,
+        payeeNote: params.reference,
+      }),
+    });
+    if (!trRes.ok) {
+      throw new Error(`Erreur transfert MTN MoMo (${trRes.status}).`);
+    }
+    return {
+      dispatched: true,
+      providerTxId: xRefId,
+      statusMessage:
+        'Ordre de transfert MTN MoMo transmis. En attente de confirmation finale.',
+    };
+  }
+
+  // Orange Money / Moov Money payout : nécessite validation manuelle si passerelle disbursement dédiée absente
   return {
-    dispatched: true,
+    dispatched: false,
     providerTxId: null,
-    statusMessage: `Ordre de transfert transmis à ${params.operator}. Confirmation opérateur attendue.`,
+    statusMessage: `Passerelle de décaissement automatique ${params.operator} non activée : demande conservée EN_ATTENTE pour paiement manuel vérifié.`,
   };
 }
 

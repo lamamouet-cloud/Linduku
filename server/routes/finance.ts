@@ -15,7 +15,14 @@ import {
   initiateOperatorDeposit,
   verifyWebhookSignature,
 } from '../services/payments.ts';
-import { applyLedgerMovement, getFinancialConfig } from '../services/wallet.ts';
+import {
+  applyBonusMovement,
+  applyLedgerMovement,
+  getFinancialConfig,
+  isRealMoneyRegulatoryReady,
+  transferPlayerToPlayerGameOnly,
+} from '../services/wallet.ts';
+import { createNotification } from '../services/messaging.ts';
 import { pushRealtimeEvent } from '../ws.ts';
 
 export const financeRouter = Router();
@@ -83,8 +90,12 @@ financeRouter.get('/wallet/summary', requireAuth, (req: AuthedRequest, res) => {
     )
     .get(userId) as { total_withdrawn: number; pending_withdrawals: number };
 
+  const cfg = getFinancialConfig();
+  const bonusFcfa = Number(user.bonus_fcfa ?? 0);
+
   res.json({
     availableFcfa: Number(user.available_fcfa ?? 0),
+    playOnlyFcfa: Number(user.play_only_fcfa ?? 0),
     pendingFcfa: Number(user.locked_fcfa ?? 0) + Number(depTotals.pending_deposits ?? 0),
     lockedFcfa: Number(user.locked_fcfa ?? 0),
     pendingDepositsFcfa: Number(depTotals.pending_deposits ?? 0),
@@ -93,6 +104,11 @@ financeRouter.get('/wallet/summary', requireAuth, (req: AuthedRequest, res) => {
     totalWithdrawnFcfa: Number(wdrTotals.total_withdrawn ?? user.total_withdrawn_fcfa ?? 0),
     totalWonFcfa: Number(user.total_won_fcfa ?? 0),
     totalLostFcfa: Number(user.total_lost_fcfa ?? 0),
+    bonusFcfa,
+    bonusPendingFcfa: Number(user.bonus_pending_fcfa ?? 0),
+    bonusValidatedFcfa: Number(user.bonus_validated_fcfa ?? 0),
+    bonusPaidFcfa: Number(user.bonus_paid_fcfa ?? 0),
+    bonusWithdrawableFcfa: bonusFcfa >= cfg.minBonusWithdrawalFcfa ? bonusFcfa : 0,
   });
 });
 
@@ -124,6 +140,14 @@ financeRouter.get('/wallet/history', requireAuth, (req: AuthedRequest, res) => {
 
   const tickets = db
     .prepare('SELECT * FROM sports_tickets WHERE user_id = ? ORDER BY created_at DESC LIMIT 100')
+    .all(userId) as Record<string, unknown>[];
+
+  const cashoutRequests = db
+    .prepare('SELECT * FROM cashout_requests WHERE user_id = ? ORDER BY created_at DESC LIMIT 50')
+    .all(userId) as Record<string, unknown>[];
+
+  const bonusWithdrawals = db
+    .prepare('SELECT * FROM bonus_withdrawals WHERE user_id = ? ORDER BY created_at DESC LIMIT 50')
     .all(userId) as Record<string, unknown>[];
 
   res.json({
@@ -189,8 +213,43 @@ financeRouter.get('/wallet/history', requireAuth, (req: AuthedRequest, res) => {
       potentialWinFcfa: Number(t.potential_win_fcfa),
       payoutFcfa: Number(t.payout_fcfa),
       status: String(t.status),
+      settlementDetail: t.settlement_detail ? String(t.settlement_detail) : null,
+      cashOutAmountFcfa:
+        t.cashout_amount_fcfa !== null && t.cashout_amount_fcfa !== undefined
+          ? Number(t.cashout_amount_fcfa)
+          : null,
+      cashedOutAt: t.cashed_out_at ? String(t.cashed_out_at) : null,
+      cashOutStatus: String(t.cashout_status ?? 'NONE'),
+      usedBonusFcfa: Boolean(t.used_bonus_fcfa),
       createdAt: String(t.created_at),
       settledAt: t.settled_at ? String(t.settled_at) : null,
+    })),
+    cashoutRequests: cashoutRequests.map((c) => ({
+      id: String(c.id),
+      ticketId: String(c.ticket_id),
+      userId: String(c.user_id),
+      stakeFcfa: Number(c.stake_fcfa),
+      potentialWinFcfa: Number(c.potential_win_fcfa),
+      offeredAmountFcfa: Number(c.offered_amount_fcfa),
+      status: String(c.status),
+      adminNote: c.admin_note ? String(c.admin_note) : null,
+      reference: String(c.reference),
+      createdAt: String(c.created_at),
+      processedAt: c.processed_at ? String(c.processed_at) : null,
+    })),
+    bonusWithdrawals: bonusWithdrawals.map((b) => ({
+      id: String(b.id),
+      userId: String(b.user_id),
+      operator: String(b.operator),
+      phoneNumber: String(b.phone_number),
+      amountFcfa: Number(b.amount_fcfa),
+      reference: String(b.reference),
+      status: String(b.status),
+      providerTxId: b.provider_tx_id ? String(b.provider_tx_id) : null,
+      rejectionReason: b.rejection_reason ? String(b.rejection_reason) : null,
+      adminNote: b.admin_note ? String(b.admin_note) : null,
+      createdAt: String(b.created_at),
+      processedAt: b.processed_at ? String(b.processed_at) : null,
     })),
   });
 });
@@ -331,6 +390,14 @@ financeRouter.post(
       ipAddress: req.ip,
     });
 
+    createNotification({
+      userId,
+      type: 'DEPOSIT',
+      title: `Dépôt initié (${reference})`,
+      message: `Demande de ${parsedAmount.toLocaleString('fr-FR')} FCFA via ${operator} enregistrée en attente de paiement/confirmation.`,
+      metadata: { depositId, reference, operator, amountFcfa: parsedAmount },
+    });
+
     const createdRow = db
       .prepare('SELECT * FROM deposits WHERE id = ?')
       .get(depositId) as Record<string, unknown>;
@@ -434,6 +501,29 @@ financeRouter.post(
       ipAddress: req.ip,
     });
 
+    createNotification({
+      userId,
+      type: 'DEPOSIT',
+      title: `Preuve transmise (${String(dep.reference)})`,
+      message: `Votre justificatif (${cleanRef || 'capture jointe'}) est en attente de vérification réelle avant crédit.`,
+      metadata: { depositId, reference: dep.reference },
+    });
+    const staffRows = db
+      .prepare("SELECT id FROM users WHERE role IN ('admin', 'developer')")
+      .all() as Array<{ id: string }>;
+    for (const staff of staffRows) {
+      createNotification({
+        userId: String(staff.id),
+        type: 'ADMIN_DEPOSIT_PROOF',
+        title: `Preuve dépôt à vérifier (${String(dep.reference)})`,
+        message: `${Number(dep.amount_fcfa).toLocaleString('fr-FR')} FCFA via ${String(dep.operator)} — Réf. opérateur : ${cleanRef || 'Capture'}`,
+      });
+      pushRealtimeEvent(String(staff.id), 'notification:new', {
+        type: 'ADMIN_DEPOSIT_PROOF',
+        depositId,
+      });
+    }
+
     const updated = db
       .prepare('SELECT * FROM deposits WHERE id = ?')
       .get(depositId) as Record<string, unknown>;
@@ -460,6 +550,14 @@ financeRouter.post(
     }
 
     const cfg = getFinancialConfig();
+    if (!isRealMoneyRegulatoryReady(cfg)) {
+      res.status(403).json({
+        error:
+          'Retraits en argent réel désactivés en attente de validation réglementaire (agrément requis dans Administration → Limites & Régulation).',
+      });
+      return;
+    }
+
     const age = calculateAgeYears(String(user.birth_date ?? ''));
     if (age === null || age < cfg.minAge) {
       res.status(403).json({
@@ -521,6 +619,21 @@ financeRouter.post(
     ) {
       res.status(400).json({
         error: `Le montant doit être compris entre ${cfg.minWithdrawalFcfa.toLocaleString('fr-FR')} FCFA et ${cfg.maxWithdrawalFcfa.toLocaleString('fr-FR')} FCFA.`,
+      });
+      return;
+    }
+
+    const withdrawableAvail = Number(user.available_fcfa ?? 0);
+    const playOnlyBalance = Number(user.play_only_fcfa ?? 0);
+    if (withdrawableAvail < parsedAmount) {
+      if (withdrawableAvail + playOnlyBalance >= parsedAmount) {
+        res.status(400).json({
+          error: `Solde principal retirable insuffisant (${withdrawableAvail.toLocaleString('fr-FR')} FCFA). Vos ${playOnlyBalance.toLocaleString('fr-FR')} FCFA de solde « Jeu uniquement » (transferts joueurs / crédits de jeu) ne peuvent pas être retirés directement : vous devez les miser pour générer des gains retirables.`,
+        });
+        return;
+      }
+      res.status(400).json({
+        error: `Solde retirable insuffisant (${withdrawableAvail.toLocaleString('fr-FR')} FCFA disponibles).`,
       });
       return;
     }
@@ -675,10 +788,22 @@ financeRouter.post('/webhooks/mobile-money/:provider', (req, res) => {
 
   const { reference, status, providerTxId } = req.body ?? {};
   const cleanRef = String(reference ?? '').trim();
+  const normalizedStatus = String(status ?? '').trim().toUpperCase();
   if (!cleanRef) {
     res.status(400).json({ error: 'Référence requise.' });
     return;
   }
+
+  const isSuccess =
+    normalizedStatus === 'SUCCEEDED' ||
+    normalizedStatus === 'SUCCESSFUL' ||
+    normalizedStatus === 'CONFIRME' ||
+    normalizedStatus === 'RETRAIT_EFFECTUE';
+  const isFailure =
+    normalizedStatus === 'FAILED' ||
+    normalizedStatus === 'ECHOUE' ||
+    normalizedStatus === 'REJECTED' ||
+    normalizedStatus === 'REFUSE';
 
   if (cleanRef.startsWith('DEP-')) {
     runAtomic(() => {
@@ -691,7 +816,7 @@ financeRouter.post('/webhooks/mobile-money/:provider', (req, res) => {
       const amount = Number(dep.amount_fcfa);
       const now = new Date().toISOString();
 
-      if (status === 'SUCCEEDED' || status === 'CONFIRME') {
+      if (isSuccess) {
         applyLedgerMovement({
           userId,
           type: 'DEPOSIT',
@@ -704,9 +829,42 @@ financeRouter.post('/webhooks/mobile-money/:provider', (req, res) => {
         db.prepare(
           "UPDATE deposits SET status = 'CONFIRME', provider_tx_id = COALESCE(?, provider_tx_id), confirmed_at = ? WHERE id = ?"
         ).run(providerTxId ? String(providerTxId) : null, now, String(dep.id));
+        createNotification({
+          userId,
+          type: 'DEPOSIT',
+          title: `Rechargement confirmé : +${amount.toLocaleString('fr-FR')} FCFA`,
+          message: `Votre dépôt ${cleanRef} via ${String(dep.operator)} a été confirmé par l’opérateur.`,
+          metadata: { reference: cleanRef, provider, providerTxId: providerTxId ?? null },
+        });
+        writeAuditLog({
+          actorUserId: `WEBHOOK:${provider}`,
+          action: 'WEBHOOK_DEPOSIT_CONFIRMED',
+          targetType: 'deposit',
+          targetId: String(dep.id),
+          details: { reference: cleanRef, providerTxId: providerTxId ?? null },
+          ipAddress: req.ip,
+        });
         pushRealtimeEvent(userId, 'wallet:updated', { type: 'DEPOSIT', reference: cleanRef });
-      } else if (status === 'FAILED' || status === 'ECHOUE') {
-        db.prepare("UPDATE deposits SET status = 'ECHOUE' WHERE id = ?").run(String(dep.id));
+      } else if (isFailure) {
+        db.prepare("UPDATE deposits SET status = 'ECHOUE', admin_note = ? WHERE id = ?").run(
+          `Échec signalé par opérateur (${provider})`,
+          String(dep.id)
+        );
+        createNotification({
+          userId,
+          type: 'DEPOSIT',
+          title: `Rechargement échoué (${cleanRef})`,
+          message: `L’opérateur ${String(dep.operator)} n’a pas validé la transaction ${cleanRef}.`,
+        });
+        writeAuditLog({
+          actorUserId: `WEBHOOK:${provider}`,
+          action: 'WEBHOOK_DEPOSIT_FAILED',
+          targetType: 'deposit',
+          targetId: String(dep.id),
+          details: { reference: cleanRef },
+          ipAddress: req.ip,
+        });
+        pushRealtimeEvent(userId, 'wallet:updated', { type: 'DEPOSIT', reference: cleanRef, status: 'ECHOUE' });
       }
     });
   } else if (cleanRef.startsWith('WDR-')) {
@@ -726,7 +884,7 @@ financeRouter.post('/webhooks/mobile-money/:provider', (req, res) => {
       const amount = Number(wdr.amount_fcfa);
       const now = new Date().toISOString();
 
-      if (status === 'SUCCEEDED' || status === 'RETRAIT_EFFECTUE') {
+      if (isSuccess) {
         applyLedgerMovement({
           userId,
           type: 'WITHDRAWAL_PAID',
@@ -742,9 +900,54 @@ financeRouter.post('/webhooks/mobile-money/:provider', (req, res) => {
         db.prepare(
           'UPDATE users SET total_withdrawn_fcfa = total_withdrawn_fcfa + ? WHERE id = ?'
         ).run(amount, userId);
+        createNotification({
+          userId,
+          type: 'WITHDRAWAL',
+          title: `Retrait effectué : ${amount.toLocaleString('fr-FR')} FCFA`,
+          message: `Votre retrait ${cleanRef} a été confirmé par l’opérateur (${provider}).`,
+        });
+        writeAuditLog({
+          actorUserId: `WEBHOOK:${provider}`,
+          action: 'WEBHOOK_WITHDRAWAL_PAID',
+          targetType: 'withdrawal',
+          targetId: String(wdr.id),
+          details: { reference: cleanRef, providerTxId: providerTxId ?? null },
+          ipAddress: req.ip,
+        });
         pushRealtimeEvent(userId, 'withdrawal:updated', {
           reference: cleanRef,
           status: 'RETRAIT_EFFECTUE',
+        });
+      } else if (isFailure) {
+        applyLedgerMovement({
+          userId,
+          type: 'WITHDRAWAL_REFUND',
+          ledgerAmountFcfa: amount,
+          availableDelta: amount,
+          lockedDelta: -amount,
+          reference: cleanRef,
+          metadata: { provider, webhookFailure: normalizedStatus },
+        });
+        db.prepare(
+          "UPDATE withdrawals SET status = 'REFUSE', rejection_reason = ? WHERE id = ?"
+        ).run(`Refusé par l’opérateur (${provider})`, String(wdr.id));
+        createNotification({
+          userId,
+          type: 'WITHDRAWAL',
+          title: `Retrait échoué (${cleanRef})`,
+          message: `Le transfert opérateur (${provider}) a échoué. Les ${amount.toLocaleString('fr-FR')} FCFA ont été recrédités sur votre solde disponible.`,
+        });
+        writeAuditLog({
+          actorUserId: `WEBHOOK:${provider}`,
+          action: 'WEBHOOK_WITHDRAWAL_FAILED_REFUNDED',
+          targetType: 'withdrawal',
+          targetId: String(wdr.id),
+          details: { reference: cleanRef },
+          ipAddress: req.ip,
+        });
+        pushRealtimeEvent(userId, 'withdrawal:updated', {
+          reference: cleanRef,
+          status: 'REFUSE',
         });
       }
     });
@@ -752,3 +955,270 @@ financeRouter.post('/webhooks/mobile-money/:provider', (req, res) => {
 
   res.json({ received: true });
 });
+
+financeRouter.post(
+  '/wallet/bonus-withdrawals',
+  requireAuth,
+  (req: AuthedRequest, res) => {
+    const user = req.authUser!;
+    const userId = String(user.id);
+    const exclusionErr = assertNotExcluded(user);
+    if (exclusionErr) {
+      res.status(403).json({ error: exclusionErr });
+      return;
+    }
+
+    const cfg = getFinancialConfig();
+    if (cfg.requireKycForReferral && String(user.kyc_status) !== 'VERIFIE') {
+      res.status(403).json({
+        error:
+          'Vérification KYC requise pour retirer les récompenses parrainage selon les conditions promotionnelles actives.',
+      });
+      return;
+    }
+
+    const { operator, phoneNumber, amountFcfa, idempotencyKey } = req.body ?? {};
+    const parsedAmount = Math.floor(Number(amountFcfa) || 0);
+    const cleanPhone = String(phoneNumber ?? '').trim().replace(/\s+/g, '');
+    const idem = String(idempotencyKey ?? '').trim() || crypto.randomUUID();
+
+    if (!VALID_OPERATORS.includes(operator as MobileMoneyProvider)) {
+      res.status(400).json({ error: 'Opérateur Mobile Money invalide.' });
+      return;
+    }
+    if (!/^\+?\d{8,15}$/.test(cleanPhone)) {
+      res.status(400).json({ error: 'Numéro Mobile Money invalide.' });
+      return;
+    }
+    if (parsedAmount < cfg.minBonusWithdrawalFcfa) {
+      res.status(400).json({
+        error: `Le retrait du bonus parrainage est autorisé à partir de ${cfg.minBonusWithdrawalFcfa.toLocaleString('fr-FR')} FCFA.`,
+      });
+      return;
+    }
+    if (parsedAmount > Number(user.bonus_fcfa ?? 0)) {
+      res.status(400).json({
+        error: 'Solde bonus disponible insuffisant pour ce retrait.',
+      });
+      return;
+    }
+
+    const existing = db
+      .prepare('SELECT * FROM bonus_withdrawals WHERE idempotency_key = ?')
+      .get(idem) as Record<string, unknown> | undefined;
+    if (existing) {
+      res.json({
+        bonusWithdrawal: existing,
+        user: sanitizeUserRow(
+          db.prepare('SELECT * FROM users WHERE id = ?').get(userId) as Record<string, unknown>
+        ),
+      });
+      return;
+    }
+
+    const bwId = `bwd-${crypto.randomUUID()}`;
+    const reference = `BWD-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+    const now = new Date().toISOString();
+
+    try {
+      runAtomic(() => {
+        applyBonusMovement({
+          userId,
+          type: 'BONUS_WITHDRAWAL_LOCK',
+          amountFcfa: parsedAmount,
+          bonusDelta: -parsedAmount,
+          reference,
+          metadata: { operator, phoneNumber: cleanPhone },
+        });
+        db.prepare(
+          `INSERT INTO bonus_withdrawals (
+            id, user_id, operator, phone_number, amount_fcfa, reference, idempotency_key, status, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'EN_ATTENTE', ?)`
+        ).run(bwId, userId, operator, cleanPhone, parsedAmount, reference, idem, now);
+      });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Impossible d’enregistrer le retrait bonus.',
+      });
+      return;
+    }
+
+    writeAuditLog({
+      actorUserId: userId,
+      action: 'BONUS_WITHDRAWAL_REQUESTED',
+      targetType: 'bonus_withdrawal',
+      targetId: bwId,
+      details: { operator, amountFcfa: parsedAmount, reference },
+      ipAddress: req.ip,
+    });
+
+    createNotification({
+      userId,
+      type: 'BONUS_PAYOUT',
+      title: `Demande de retrait bonus (${reference})`,
+      message: `Votre demande de retrait bonus de ${parsedAmount.toLocaleString('fr-FR')} FCFA via ${operator} est enregistrée et en attente de validation.`,
+      metadata: { reference, amountFcfa: parsedAmount },
+    });
+    pushRealtimeEvent(userId, 'notification:new', {
+      type: 'BONUS_PAYOUT',
+      reference,
+    });
+
+    const freshUser = db
+      .prepare('SELECT * FROM users WHERE id = ?')
+      .get(userId) as Record<string, unknown>;
+    res.status(201).json({
+      bonusWithdrawal: {
+        id: bwId,
+        userId,
+        operator,
+        phoneNumber: cleanPhone,
+        amountFcfa: parsedAmount,
+        reference,
+        status: 'EN_ATTENTE',
+        createdAt: now,
+      },
+      user: sanitizeUserRow(freshUser, req.authSession),
+      message: 'Demande de retrait du solde bonus enregistrée et en attente de validation.',
+    });
+  }
+);
+
+financeRouter.get('/wallet/transfers', requireAuth, (req: AuthedRequest, res) => {
+  const userId = String(req.authUser!.id);
+  const rows = db
+    .prepare(
+      `SELECT * FROM player_transfers
+       WHERE from_user_id = ? OR to_user_id = ?
+       ORDER BY created_at DESC LIMIT 80`
+    )
+    .all(userId, userId) as Record<string, unknown>[];
+
+  res.json({
+    transfers: rows.map((r) => ({
+      id: String(r.id),
+      fromUserId: String(r.from_user_id),
+      fromUsername: String(r.from_username),
+      toUserId: String(r.to_user_id),
+      toUsername: String(r.to_username),
+      amountFcfa: Number(r.amount_fcfa),
+      note: String(r.note ?? ''),
+      createdAt: String(r.created_at),
+    })),
+  });
+});
+
+financeRouter.post('/wallet/transfer', requireAuth, (req: AuthedRequest, res) => {
+  const user = req.authUser!;
+  const userId = String(user.id);
+  const exclusionErr = assertNotExcluded(user);
+  if (exclusionErr) {
+    res.status(403).json({ error: exclusionErr });
+    return;
+  }
+
+  const { recipientQuery, amountFcfa, note } = req.body ?? {};
+  const cleanRecipient = String(recipientQuery ?? '').trim();
+  const parsedAmount = Math.floor(Number(amountFcfa) || 0);
+
+  if (!cleanRecipient) {
+    res.status(400).json({ error: 'Saisissez le pseudo, l’ID (LDF-...) ou le téléphone du joueur destinataire.' });
+    return;
+  }
+  if (!Number.isFinite(parsedAmount) || parsedAmount < 50) {
+    res.status(400).json({ error: 'Le montant minimum d’un transfert joueur est de 50 FCFA.' });
+    return;
+  }
+
+  const phoneDigits = cleanRecipient.replace(/\s+/g, '');
+  const target = db
+    .prepare(
+      `SELECT id, username, suspended, account_status
+       FROM users
+       WHERE id = ? OR username_key = ? OR REPLACE(phone, ' ', '') = ?
+       LIMIT 1`
+    )
+    .get(cleanRecipient.toUpperCase(), cleanRecipient.toLowerCase(), phoneDigits) as
+    | { id: string; username: string; suspended: number; account_status: string }
+    | undefined;
+
+  if (!target) {
+    res.status(404).json({ error: 'Aucun joueur trouvé avec cet identifiant, pseudo ou numéro.' });
+    return;
+  }
+  if (target.id === userId) {
+    res.status(400).json({ error: 'Vous ne pouvez pas vous transférer de l’argent à vous-même.' });
+    return;
+  }
+  if (Boolean(target.suspended) || String(target.account_status) !== 'ACTIF') {
+    res.status(403).json({ error: 'Le compte du destinataire est suspendu ou inactif.' });
+    return;
+  }
+
+  let transferResult: { transferId: string; createdAt: string };
+  try {
+    transferResult = runAtomic(() =>
+      transferPlayerToPlayerGameOnly({
+        fromUserId: userId,
+        fromUsername: String(user.username),
+        toUserId: target.id,
+        toUsername: target.username,
+        amountFcfa: parsedAmount,
+        note: typeof note === 'string' ? note : '',
+      })
+    );
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Solde principal insuffisant pour ce transfert.',
+    });
+    return;
+  }
+
+  writeAuditLog({
+    actorUserId: userId,
+    action: 'PLAYER_P2P_GAME_ONLY_TRANSFER',
+    targetType: 'player_transfer',
+    targetId: transferResult.transferId,
+    details: {
+      toUserId: target.id,
+      toUsername: target.username,
+      amountFcfa: parsedAmount,
+    },
+    ipAddress: req.ip,
+  });
+
+  createNotification({
+    userId: target.id,
+    type: 'SYSTEM',
+    title: `Transfert reçu : +${parsedAmount.toLocaleString('fr-FR')} FCFA (Jeu uniquement)`,
+    message: `${String(user.username)} vous a transféré ${parsedAmount.toLocaleString('fr-FR')} FCFA. Ce montant est utilisable uniquement pour jouer (non retirable directement).`,
+    metadata: { transferId: transferResult.transferId, fromUserId: userId },
+  });
+
+  pushRealtimeEvent(target.id, 'wallet:updated', {
+    type: 'PLAYER_TRANSFER_IN',
+    amountFcfa: parsedAmount,
+    transferId: transferResult.transferId,
+  });
+
+  const freshUser = db
+    .prepare('SELECT * FROM users WHERE id = ?')
+    .get(userId) as Record<string, unknown>;
+
+  res.status(201).json({
+    ok: true,
+    transfer: {
+      id: transferResult.transferId,
+      fromUserId: userId,
+      fromUsername: String(user.username),
+      toUserId: target.id,
+      toUsername: target.username,
+      amountFcfa: parsedAmount,
+      note: typeof note === 'string' ? note.trim().slice(0, 140) : '',
+      createdAt: transferResult.createdAt,
+    },
+    user: sanitizeUserRow(freshUser, req.authSession),
+    message: `${parsedAmount.toLocaleString('fr-FR')} FCFA transférés à ${target.username} (solde jeu uniquement).`,
+  });
+});
+

@@ -1,10 +1,21 @@
-let memoryBearerToken: string | null = null;
+let memoryBearerToken: string | null =
+  typeof window !== 'undefined' ? localStorage.getItem('ldf_token') : null;
 
 export function setAuthToken(token: string | null): void {
   memoryBearerToken = token;
+  if (typeof window !== 'undefined') {
+    if (token) {
+      localStorage.setItem('ldf_token', token);
+    } else {
+      localStorage.removeItem('ldf_token');
+    }
+  }
 }
 
 export function getAuthToken(): string | null {
+  if (!memoryBearerToken && typeof window !== 'undefined') {
+    memoryBearerToken = localStorage.getItem('ldf_token');
+  }
   return memoryBearerToken;
 }
 

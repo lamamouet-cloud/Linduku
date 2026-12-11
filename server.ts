@@ -3,8 +3,14 @@ import http from 'node:http';
 import path from 'node:path';
 import express from 'express';
 import { initDatabase } from './server/db.ts';
+import { seedRestoredAccountsAndMatches } from './server/services/seedData.ts';
 import { initAutonomousVirtualEngine } from './server/services/autonomousVirtualEngine.ts';
+import { initLiveMatchEngine } from './server/services/liveMatchEngine.ts';
+import { aiRouter } from './server/routes/ai.ts';
+import { arcadeRouter } from './server/routes/arcade.ts';
 import { authAndProfileRouter } from './server/routes/authAndProfile.ts';
+import { casinoRouter } from './server/routes/casino.ts';
+import { communityAndAdsRouter } from './server/routes/communityAndAds.ts';
 import { financeRouter } from './server/routes/finance.ts';
 import { footballAndAdminRouter } from './server/routes/footballAndAdmin.ts';
 import { gamesAndSocialRouter } from './server/routes/gamesAndSocial.ts';
@@ -12,7 +18,9 @@ import { initWebSocketServer } from './server/ws.ts';
 
 async function startServer() {
   initDatabase();
+  seedRestoredAccountsAndMatches();
   initAutonomousVirtualEngine();
+  initLiveMatchEngine();
 
 
   const app = express();
@@ -34,7 +42,11 @@ async function startServer() {
   app.use('/api', authAndProfileRouter);
   app.use('/api', financeRouter);
   app.use('/api', gamesAndSocialRouter);
+  app.use('/api', casinoRouter);
   app.use('/api', footballAndAdminRouter);
+  app.use('/api', communityAndAdsRouter);
+  app.use('/api', arcadeRouter);
+  app.use('/api', aiRouter);
 
   const isProd = process.env.NODE_ENV === 'production';
 

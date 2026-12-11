@@ -1,6 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import { AdminDashboard } from './components/AdminDashboard';
+import { AiAssistantDrawer } from './components/AiAssistantDrawer';
+import { ArcadeHub } from './components/ArcadeHub';
 import { AuthScreen } from './components/AuthScreen';
+import { CasinoHub } from './components/CasinoHub';
+import { CommunityHub } from './components/CommunityHub';
 import { ConfettiCanvas } from './components/ConfettiCanvas';
 import { CouponPanel } from './components/CouponPanel';
 import { DuelArena } from './components/DuelArena';
@@ -17,6 +21,7 @@ import { WalletView } from './components/WalletView';
 import { WithdrawPage } from './components/WithdrawPage';
 import { THEMES } from './data/themes';
 import {
+  BonusWithdrawalRecord,
   DepositRecord,
   Difficulty,
   FinancialConfig,
@@ -25,6 +30,7 @@ import {
   GameScreen,
   GameSessionRecord,
   LedgerEntry,
+  NotificationRecord,
   OperatorConfig,
   RankTitle,
   Riddle,
@@ -51,7 +57,13 @@ const DEFAULT_CONFIG: FinancialConfig = {
   regulatoryLicense: '',
   regulatoryAuthority: 'Autorité Nationale de Régulation des Jeux',
   apkDownloadUrl: '',
-  casinoAuthorized: false,
+  casinoAuthorized: true,
+  cashoutEnabled: true,
+  referralRewardFcfa: 50,
+  minBonusWithdrawalFcfa: 3000,
+  bonusPlayEnabled: true,
+  manualBettingMode: true,
+  regulatoryValidated: true,
 };
 
 export default function App() {
@@ -59,13 +71,15 @@ export default function App() {
   const [config, setConfig] = useState<FinancialConfig>(DEFAULT_CONFIG);
   const [operators, setOperators] = useState<OperatorConfig[]>([]);
   const [needsAdminBootstrap, setNeedsAdminBootstrap] = useState(false);
+  const [envPasscodeConfigured, setEnvPasscodeConfigured] = useState(false);
 
-  const [themeId, setThemeId] = useState<ThemeId>('sombre');
+  const [themeId, setThemeId] = useState<ThemeId>('classique');
   const [screen, setScreen] = useState<GameScreen>('HOME');
   const [searchQuery, setSearchQuery] = useState('');
 
   // Persistent Sportsbook Coupon State
   const [slip, setSlip] = useState<FootballOddsSelection[]>([]);
+  const [betBuilderMode, setBetBuilderMode] = useState(false);
 
   // Solo Game State
   const [selectedCategory, setSelectedCategory] =
@@ -96,14 +110,19 @@ export default function App() {
     netProfitFcfa: number;
   } | null>(null);
 
-  // History, Wallet & Social State
+  // History, Wallet, Notifications & Social State
   const [walletSummary, setWalletSummary] = useState<WalletSummary | null>(null);
   const [ledger, setLedger] = useState<LedgerEntry[]>([]);
   const [deposits, setDeposits] = useState<DepositRecord[]>([]);
   const [withdrawals, setWithdrawals] = useState<WithdrawalRecord[]>([]);
+  const [bonusWithdrawals, setBonusWithdrawals] = useState<
+    BonusWithdrawalRecord[]
+  >([]);
   const [gamesHistory, setGamesHistory] = useState<GameSessionRecord[]>([]);
   const [ticketsHistory, setTicketsHistory] = useState<SportsTicket[]>([]);
   const [friends, setFriends] = useState<FriendRelation[]>([]);
+  const [notifications, setNotifications] = useState<NotificationRecord[]>([]);
+  const [unreadCount, setUnreadCount] = useState(0);
   const [duelRefreshSignal, setDuelRefreshSignal] = useState(0);
   const [incomingAssistHint, setIncomingAssistHint] = useState<string | null>(
     null
@@ -111,13 +130,15 @@ export default function App() {
 
   // UI Overlays & Effects
   const [rechargeOpen, setRechargeOpen] = useState(false);
+  const [aiDrawerOpen, setAiDrawerOpen] = useState(false);
+  const [liveCount, setLiveCount] = useState(0);
   const [confettiKey, setConfettiKey] = useState(0);
   const [soundMuted, setSoundMuted] = useState(false);
   const [globalError, setGlobalError] = useState<string | null>(null);
 
   const seenIdsRef = useRef<Set<string>>(new Set());
   const generationSeedRef = useRef(0);
-  const theme = THEMES[themeId] ?? THEMES.sombre;
+  const theme = THEMES[themeId] ?? THEMES.classique;
 
   const loadPublicConfig = async () => {
     try {
@@ -125,10 +146,12 @@ export default function App() {
         config: FinancialConfig;
         operators: OperatorConfig[];
         needsAdminBootstrap: boolean;
+        envPasscodeConfigured?: boolean;
       }>('/api/config/public');
       setConfig(res.config);
       setOperators(res.operators);
       setNeedsAdminBootstrap(res.needsAdminBootstrap);
+      setEnvPasscodeConfigured(Boolean(res.envPasscodeConfigured));
     } catch {
       // fallback to defaults
     }
@@ -136,10 +159,11 @@ export default function App() {
 
   const loadWalletAndSocial = async () => {
     try {
-      const [hist, sum, fr, meRes] = await Promise.all([
+      const [hist, sum, fr, meRes, notifRes] = await Promise.all([
         apiRequest<{
           deposits: DepositRecord[];
           withdrawals: WithdrawalRecord[];
+          bonusWithdrawals?: BonusWithdrawalRecord[];
           games: GameSessionRecord[];
           tickets: SportsTicket[];
           ledger: LedgerEntry[];
@@ -147,15 +171,22 @@ export default function App() {
         apiRequest<WalletSummary>('/api/wallet/summary'),
         apiRequest<{ friends: FriendRelation[] }>('/api/friends'),
         apiRequest<{ user: UserAccount }>('/api/me'),
+        apiRequest<{
+          notifications: NotificationRecord[];
+          unreadCount: number;
+        }>('/api/notifications'),
       ]);
       setDeposits(hist.deposits);
       setWithdrawals(hist.withdrawals);
+      setBonusWithdrawals(hist.bonusWithdrawals ?? []);
       setGamesHistory(hist.games);
       setTicketsHistory(hist.tickets);
       setLedger(hist.ledger);
       setWalletSummary(sum);
       setFriends(fr.friends);
       setUser(meRes.user);
+      setNotifications(notifRes.notifications);
+      setUnreadCount(notifRes.unreadCount);
     } catch {
       // ignore transient error
     }
@@ -163,6 +194,19 @@ export default function App() {
 
   useEffect(() => {
     void loadPublicConfig();
+    const token = getAuthToken();
+    if (token) {
+      apiRequest<{ user: UserAccount }>('/api/me')
+        .then((res) => {
+          setUser(res.user);
+          const preferred = res.user.preferredTheme as ThemeId;
+          setThemeId(THEMES[preferred] ? preferred : 'classique');
+          void loadWalletAndSocial();
+        })
+        .catch(() => {
+          setAuthToken(null);
+        });
+    }
   }, []);
 
   useEffect(() => {
@@ -173,48 +217,117 @@ export default function App() {
     }
   }, [theme.isDark]);
 
-  // WebSocket temps réel authentifié dès que l'utilisateur est connecté
+  // WebSocket temps réel résilient avec reconnexion automatique (mobile/perte réseau)
   useEffect(() => {
     if (!user) return;
     const token = getAuthToken();
     if (!token) return;
 
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${protocol}//${window.location.host}/ws?token=${encodeURIComponent(token)}`;
-    const ws = new WebSocket(wsUrl);
+    let closedIntentionally = false;
+    let ws: WebSocket | null = null;
+    let reconnectTimer: number | null = null;
+    let attempt = 0;
 
-    ws.onmessage = (evt) => {
-      try {
-        const msg = JSON.parse(String(evt.data)) as {
-          event: string;
-          payload: Record<string, unknown>;
-        };
-        if (
-          msg.event.startsWith('duel:') ||
-          msg.event.startsWith('friend:') ||
-          msg.event.startsWith('assist:')
-        ) {
-          setDuelRefreshSignal((n) => n + 1);
+    const connect = () => {
+      if (closedIntentionally) return;
+      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const wsUrl = `${protocol}//${window.location.host}/ws?token=${encodeURIComponent(token)}`;
+      ws = new WebSocket(wsUrl);
+
+      ws.onopen = () => {
+        const wasReconnect = attempt > 0;
+        attempt = 0;
+        if (wasReconnect) {
+          // Resynchronisation complète après coupure réseau
+          window.dispatchEvent(new CustomEvent('indufuku:matches-updated'));
           void loadWalletAndSocial();
         }
-        if (msg.event === 'assist:hint' && msg.payload.hint) {
-          setIncomingAssistHint(
-            `${String(msg.payload.from)} : « ${String(msg.payload.hint)} »`
-          );
+      };
+
+      ws.onmessage = (evt) => {
+        try {
+          const msg = JSON.parse(String(evt.data)) as {
+            event: string;
+            payload: Record<string, unknown>;
+          };
+          if (
+            msg.event.startsWith('duel:') ||
+            msg.event.startsWith('friend:') ||
+            msg.event.startsWith('assist:')
+          ) {
+            setDuelRefreshSignal((n) => n + 1);
+            void loadWalletAndSocial();
+          }
+          if (msg.event === 'assist:hint' && msg.payload.hint) {
+            setIncomingAssistHint(
+              `${String(msg.payload.from)} : « ${String(msg.payload.hint)} »`
+            );
+          }
+          if (
+            msg.event === 'wallet:updated' ||
+            msg.event === 'withdrawal:updated' ||
+            msg.event === 'ticket:settled' ||
+            msg.event === 'notification:new'
+          ) {
+            void loadWalletAndSocial();
+          }
+          if (
+            msg.event === 'matches:updated' ||
+            msg.event === 'virtual:matches-updated' ||
+            msg.event === 'match:score-updated' ||
+            msg.event === 'match:odds-updated' ||
+            msg.event === 'match:market-lock' ||
+            msg.event === 'match:fallback-manual'
+          ) {
+            window.dispatchEvent(
+              new CustomEvent('indufuku:matches-updated', {
+                detail: { event: msg.event, payload: msg.payload },
+              })
+            );
+          }
+          if (msg.event === 'admin:risk-alert') {
+            window.dispatchEvent(
+              new CustomEvent('indufuku:risk-alert', { detail: msg.payload })
+            );
+          }
+        } catch {
+          // ignore malformed frame
         }
-        if (
-          msg.event === 'wallet:updated' ||
-          msg.event === 'withdrawal:updated'
-        ) {
-          void loadWalletAndSocial();
-        }
-      } catch {
-        // ignore malformed frame
+      };
+
+      ws.onclose = () => {
+        if (closedIntentionally) return;
+        const delayMs = Math.min(15000, 1000 * Math.pow(2, attempt));
+        attempt += 1;
+        reconnectTimer = window.setTimeout(connect, delayMs);
+      };
+
+      ws.onerror = () => {
+        ws?.close();
+      };
+    };
+
+    const handleNetworkOrVisible = () => {
+      if (
+        document.visibilityState === 'visible' &&
+        (!ws || ws.readyState === WebSocket.CLOSED)
+      ) {
+        if (reconnectTimer) window.clearTimeout(reconnectTimer);
+        attempt = Math.min(attempt, 1);
+        connect();
       }
     };
 
+    connect();
+    window.addEventListener('online', handleNetworkOrVisible);
+    document.addEventListener('visibilitychange', handleNetworkOrVisible);
+
     return () => {
-      ws.close();
+      closedIntentionally = true;
+      if (reconnectTimer) window.clearTimeout(reconnectTimer);
+      window.removeEventListener('online', handleNetworkOrVisible);
+      document.removeEventListener('visibilitychange', handleNetworkOrVisible);
+      ws?.close();
     };
   }, [user?.id]);
 
@@ -237,7 +350,7 @@ export default function App() {
   const handleAuthenticated = (loggedUser: UserAccount) => {
     setUser(loggedUser);
     const preferred = loggedUser.preferredTheme as ThemeId;
-    setThemeId(THEMES[preferred] ? preferred : 'sombre');
+    setThemeId(THEMES[preferred] ? preferred : 'classique');
     setScreen('HOME');
     void loadWalletAndSocial();
   };
@@ -250,6 +363,41 @@ export default function App() {
     setRoundRiddles([]);
     setActiveSessionId(null);
     setSlip([]);
+    setNotifications([]);
+    setUnreadCount(0);
+  };
+
+  const handleMarkNotificationsRead = (id?: string) => {
+    void apiRequest('/api/notifications/read', {
+      method: 'POST',
+      body: id ? { id } : {},
+    }).then(() => void loadWalletAndSocial());
+  };
+
+  const handleTicketUpdated = (
+    updatedUser: UserAccount,
+    updatedTicket: SportsTicket
+  ) => {
+    setUser(updatedUser);
+    setTicketsHistory((prev) =>
+      prev.map((t) => (t.id === updatedTicket.id ? updatedTicket : t))
+    );
+    void loadWalletAndSocial();
+  };
+
+  const handleTicketDeleted = (ticketId: string, updatedUser?: UserAccount) => {
+    if (updatedUser) {
+      setUser(updatedUser);
+    }
+    setTicketsHistory((prev) => prev.filter((t) => t.id !== ticketId));
+    void loadWalletAndSocial();
+  };
+
+  const handleLoadSelections = (selections: FootballOddsSelection[]) => {
+    const clean = selections.slice(0, 20);
+    const uniqueMatches = new Set(clean.map((s) => s.matchId));
+    setBetBuilderMode(uniqueMatches.size < clean.length);
+    setSlip(clean);
   };
 
   const toggleSlipSelection = (sel: FootballOddsSelection) => {
@@ -270,7 +418,9 @@ export default function App() {
             )
         );
       }
-      // 1 sélection max par match
+      if (betBuilderMode) {
+        return [...prev, sel];
+      }
       return [...prev.filter((s) => s.matchId !== sel.matchId), sel];
     });
   };
@@ -476,15 +626,20 @@ export default function App() {
         theme={theme}
         activeScreen={screen}
         availableFcfa={user.availableFcfa}
-        isAdmin={user.role === 'admin'}
+        isAdmin={user.role === 'admin' || user.role === 'developer'}
         casinoAuthorized={Boolean(config.casinoAuthorized)}
         searchQuery={searchQuery}
         slipCount={slip.length}
+        liveCount={liveCount}
+        notifications={notifications}
+        unreadCount={unreadCount}
+        onMarkNotificationsRead={handleMarkNotificationsRead}
         onSearchChange={(q) => {
           setSearchQuery(q);
           if (
             q.trim() &&
             screen !== 'HOME' &&
+            screen !== 'LIVE' &&
             screen !== 'SPORTS' &&
             screen !== 'FIFA' &&
             screen !== 'ESPORTS'
@@ -495,19 +650,21 @@ export default function App() {
         onToggleDarkLight={handleThemeChange}
         onNavigate={handleNavigate}
         onOpenRecharge={() => setRechargeOpen(true)}
+        onOpenAiAssistant={() => setAiDrawerOpen(true)}
       />
 
-      <main className="flex-1 px-4 sm:px-6 py-5 sm:py-7 pb-24 lg:pb-8">
+      <main className="flex-1 px-3 sm:px-6 py-4 sm:py-7 pb-28 lg:pb-8">
         {globalError && (
           <div
             role="alert"
-            className="max-w-7xl mx-auto mb-5 rounded-xl border border-red-500/40 bg-red-500/10 px-4 py-3 text-sm font-medium text-red-600 dark:text-red-400"
+            className="max-w-7xl mx-auto mb-5 rounded-xl border border-[#FECACA] bg-[#FEF2F2] px-4 py-3 text-sm font-semibold text-[#B9141C]"
           >
             {globalError}
           </div>
         )}
 
         {(screen === 'HOME' ||
+          screen === 'LIVE' ||
           screen === 'SPORTS' ||
           screen === 'FIFA' ||
           screen === 'ESPORTS') && (
@@ -518,6 +675,9 @@ export default function App() {
             mode={screen}
             searchQuery={searchQuery}
             slip={slip}
+            betBuilderMode={betBuilderMode}
+            onToggleBetBuilder={setBetBuilderMode}
+            onLoadSelections={handleLoadSelections}
             onToggleSelection={toggleSlipSelection}
             onRemoveSelection={removeSlipSelection}
             onUpdateSelection={updateSlipSelection}
@@ -527,8 +687,13 @@ export default function App() {
               setTicketsHistory((prev) => [newTicket, ...prev]);
               void loadWalletAndSocial();
             }}
+            onTicketUpdated={handleTicketUpdated}
+            onTicketDeleted={handleTicketDeleted}
+            onUserUpdated={setUser}
+            onLiveCountChange={setLiveCount}
             onNavigate={handleNavigate}
             onOpenRecharge={() => setRechargeOpen(true)}
+            onOpenAiAssistant={() => setAiDrawerOpen(true)}
           />
         )}
 
@@ -539,6 +704,9 @@ export default function App() {
             config={config}
             slip={slip}
             tickets={ticketsHistory}
+            betBuilderMode={betBuilderMode}
+            onToggleBetBuilder={setBetBuilderMode}
+            onLoadSelections={handleLoadSelections}
             onRemoveSelection={removeSlipSelection}
             onUpdateSelection={updateSlipSelection}
             onClearSlip={() => setSlip([])}
@@ -547,8 +715,51 @@ export default function App() {
               setTicketsHistory((prev) => [newTicket, ...prev]);
               void loadWalletAndSocial();
             }}
+            onTicketUpdated={handleTicketUpdated}
+            onTicketDeleted={handleTicketDeleted}
+            onUserUpdated={setUser}
             onOpenRecharge={() => setRechargeOpen(true)}
             fullPage
+          />
+        )}
+
+        {screen === 'CASINO' && (
+          <CasinoHub
+            theme={theme}
+            user={user}
+            config={config}
+            onUserUpdated={(u) => {
+              setUser(u);
+              void loadWalletAndSocial();
+            }}
+            onOpenRecharge={() => setRechargeOpen(true)}
+          />
+        )}
+
+        {screen === 'ARCADE' && (
+          <ArcadeHub
+            user={user}
+            theme={theme}
+            onUserUpdated={(u) => {
+              setUser(u);
+              void loadWalletAndSocial();
+            }}
+            onOpenDeposit={() => setRechargeOpen(true)}
+          />
+        )}
+
+        {screen === 'COMMUNITY' && (
+          <CommunityHub
+            theme={theme}
+            user={user}
+            onUserUpdated={(u) => {
+              setUser(u);
+              void loadWalletAndSocial();
+            }}
+            onLoadSelectionsToSlip={(selections) => {
+              handleLoadSelections(selections);
+              setScreen('SPORTS');
+            }}
           />
         )}
 
@@ -634,10 +845,15 @@ export default function App() {
             ledger={ledger}
             deposits={deposits}
             withdrawals={withdrawals}
+            bonusWithdrawals={bonusWithdrawals}
             onOpenRecharge={() => setRechargeOpen(true)}
             onOpenWithdraw={() => setScreen('WITHDRAW')}
             onNavigate={handleNavigate}
             onRefresh={() => void loadWalletAndSocial()}
+            onBonusWithdrawalCreated={(u) => {
+              setUser(u);
+              void loadWalletAndSocial();
+            }}
           />
         )}
 
@@ -667,6 +883,8 @@ export default function App() {
             tickets={ticketsHistory}
             ledger={ledger}
             onRefresh={() => void loadWalletAndSocial()}
+            onTicketUpdated={handleTicketUpdated}
+            onTicketDeleted={handleTicketDeleted}
           />
         )}
 
@@ -686,6 +904,7 @@ export default function App() {
             theme={theme}
             user={user}
             needsAdminBootstrap={needsAdminBootstrap}
+            envPasscodeConfigured={envPasscodeConfigured}
             onUserUpdated={(u) => {
               setUser(u);
               setNeedsAdminBootstrap(false);
@@ -699,7 +918,7 @@ export default function App() {
       </main>
 
       <footer
-        className={`border-t px-4 sm:px-6 py-4 pb-20 lg:pb-4 text-xs ${theme.borderClass} ${theme.textSecondaryClass}`}
+        className={`border-t px-4 sm:px-6 py-4 pb-24 lg:pb-4 text-xs ${theme.borderClass} ${theme.textSecondaryClass}`}
       >
         <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-2">
           <span>
@@ -709,7 +928,7 @@ export default function App() {
               : ''}{' '}
             · {config.regulatoryAuthority}
           </span>
-          <span>Jeu responsable {config.minAge}+ · Côte d’Ivoire · INDUFUKU</span>
+          <span>Jeu responsable {config.minAge}+ · Côte d’Ivoire · INDUFUKUBET</span>
         </div>
       </footer>
 
@@ -717,7 +936,14 @@ export default function App() {
         theme={theme}
         activeScreen={screen}
         slipCount={slip.length}
+        liveCount={liveCount}
         onNavigate={handleNavigate}
+      />
+
+      <AiAssistantDrawer
+        theme={theme}
+        open={aiDrawerOpen}
+        onClose={() => setAiDrawerOpen(false)}
       />
 
       {rechargeOpen && (

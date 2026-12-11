@@ -25,8 +25,11 @@ import {
 } from '../security.ts';
 import {
   applyLedgerMovement,
+  applyPlayWalletDeduction,
+  applyPlayWalletRefund,
   computeCappedWin,
   getFinancialConfig,
+  isRealMoneyRegulatoryReady,
 } from '../services/wallet.ts';
 import { pushRealtimeEvent } from '../ws.ts';
 
@@ -47,9 +50,14 @@ function getCustomRiddlesFromDb(): Riddle[] {
   }));
 }
 
-function getStageRule(difficulty: Difficulty | 'Mixte', stage: number) {
-  const stages = STAGE_RULES[difficulty] ?? STAGE_RULES.Mixte;
-  return stages.find((s) => s.stage === stage) ?? stages[0];
+function getStageRule(_difficulty: Difficulty | 'Mixte', stage: number) {
+  const rule = STAGE_RULES.find((s) => s.stage === stage) ?? STAGE_RULES[0];
+  return { 
+    ...rule, 
+    questionCount: rule.count, 
+    minCorrectToWin: rule.minCorrect,
+    multiplier: 1.5 
+  };
 }
 
 gamesAndSocialRouter.get('/riddles/custom', requireAuth, (_req, res) => {
@@ -111,6 +119,14 @@ gamesAndSocialRouter.post(
     const cfg = getFinancialConfig();
 
     if (parsedStake > 0) {
+      if (!isRealMoneyRegulatoryReady(cfg)) {
+        res.status(403).json({
+          error:
+            'Les parties en argent réel FCFA sont désactivées en attente de validation réglementaire. Jouez gratuitement en mode points ou activez l’agrément dans l’espace Administrateur.',
+        });
+        return;
+      }
+
       if (user.self_excluded_until) {
         const until = new Date(String(user.self_excluded_until));
         if (until.getTime() > Date.now()) {
@@ -168,29 +184,31 @@ gamesAndSocialRouter.post(
 
     try {
       runAtomic(() => {
+        let playOnlyUsed = 0;
         if (parsedStake > 0) {
-          applyLedgerMovement({
+          const deducted = applyPlayWalletDeduction({
             userId,
-            type: 'BET_LOCK',
-            ledgerAmountFcfa: parsedStake,
-            availableDelta: -parsedStake,
-            lockedDelta: parsedStake,
+            stakeFcfa: parsedStake,
+            lockAvailable: true,
+            ledgerType: 'BET_LOCK',
             reference: sessionId,
             metadata: { mode: 'SOLO', difficulty: diff, stage: parsedStage },
           });
+          playOnlyUsed = deducted.playOnlyUsed;
         }
 
         db.prepare(
           `INSERT INTO game_sessions (
-            id, mode, category, difficulty, stage, stake_fcfa, potential_win_fcfa,
+            id, mode, category, difficulty, stage, stake_fcfa, play_only_used_fcfa, potential_win_fcfa,
             host_user_id, riddles_json, status, idempotency_key, created_at
-          ) VALUES (?, 'SOLO', ?, ?, ?, ?, ?, ?, ?, 'EN_COURS', ?, ?)`
+          ) VALUES (?, 'SOLO', ?, ?, ?, ?, ?, ?, ?, ?, 'EN_COURS', ?, ?)`
         ).run(
           sessionId,
           cat,
           diff,
           parsedStage,
           parsedStake,
+          playOnlyUsed,
           potentialWin,
           userId,
           JSON.stringify(riddles),
@@ -301,6 +319,8 @@ gamesAndSocialRouter.post(
       }
 
       if (stake > 0) {
+        const playOnlyUsed = Math.max(0, Number(session.play_only_used_fcfa ?? 0));
+        const availableUsed = Math.max(0, stake - playOnlyUsed);
         if (won) {
           const potentialTotal = Number(session.potential_win_fcfa);
           const rawNet = Math.max(0, potentialTotal - stake);
@@ -313,9 +333,9 @@ gamesAndSocialRouter.post(
             type: 'BET_WIN',
             ledgerAmountFcfa: cappedProfit,
             availableDelta: payoutFcfa,
-            lockedDelta: -stake,
+            lockedDelta: -availableUsed,
             reference: sessionId,
-            metadata: { correctCount, total: riddles.length, gradeOutOf20 },
+            metadata: { correctCount, total: riddles.length, gradeOutOf20, playOnlyUsed },
           });
 
           db.prepare(
@@ -331,9 +351,9 @@ gamesAndSocialRouter.post(
             type: 'BET_LOSS',
             ledgerAmountFcfa: stake,
             availableDelta: 0,
-            lockedDelta: -stake,
+            lockedDelta: -availableUsed,
             reference: sessionId,
-            metadata: { correctCount, minRequired: rule.minCorrectToWin },
+            metadata: { correctCount, minRequired: rule.minCorrectToWin, playOnlyUsed },
           });
 
           db.prepare(
@@ -430,14 +450,16 @@ gamesAndSocialRouter.post(
     }
 
     const stake = Number(session.stake_fcfa);
+    const playOnlyUsed = Math.max(0, Number(session.play_only_used_fcfa ?? 0));
+    const availableUsed = Math.max(0, stake - playOnlyUsed);
     runAtomic(() => {
       if (stake > 0) {
-        applyLedgerMovement({
+        applyPlayWalletRefund({
           userId,
-          type: 'BET_REFUND',
-          ledgerAmountFcfa: stake,
-          availableDelta: stake,
-          lockedDelta: -stake,
+          playOnlyUsed,
+          availableUsed,
+          unlockAvailable: true,
+          ledgerType: 'BET_REFUND',
           reference: sessionId,
           metadata: { reason: 'Annulation technique' },
         });
@@ -719,6 +741,13 @@ gamesAndSocialRouter.post(
     }
 
     if (parsedStake > 0) {
+      if (!isRealMoneyRegulatoryReady(cfg)) {
+        res.status(403).json({
+          error:
+            'Les duels en argent réel FCFA sont désactivés en attente de validation réglementaire (agrément requis dans Administration).',
+        });
+        return;
+      }
       const age = calculateAgeYears(String(user.birth_date ?? ''));
       if (age === null || age < cfg.minAge) {
         res.status(403).json({
@@ -748,28 +777,30 @@ gamesAndSocialRouter.post(
 
     try {
       runAtomic(() => {
+        let playOnlyUsed = 0;
         if (parsedStake > 0) {
-          applyLedgerMovement({
+          const deducted = applyPlayWalletDeduction({
             userId,
-            type: 'BET_LOCK',
-            ledgerAmountFcfa: parsedStake,
-            availableDelta: -parsedStake,
-            lockedDelta: parsedStake,
+            stakeFcfa: parsedStake,
+            lockAvailable: true,
+            ledgerType: 'BET_LOCK',
             reference: duelId,
             metadata: { mode: 'DUEL' },
           });
+          playOnlyUsed = deducted.playOnlyUsed;
         }
 
         db.prepare(
           `INSERT INTO game_sessions (
-            id, mode, category, difficulty, stage, stake_fcfa, potential_win_fcfa,
+            id, mode, category, difficulty, stage, stake_fcfa, play_only_used_fcfa, potential_win_fcfa,
             host_user_id, guest_user_id, riddles_json, status, idempotency_key, created_at
-          ) VALUES (?, 'DUEL', ?, ?, 1, ?, ?, ?, ?, ?, 'EN_ATTENTE', ?, ?)`
+          ) VALUES (?, 'DUEL', ?, ?, 1, ?, ?, ?, ?, ?, ?, 'EN_ATTENTE', ?, ?)`
         ).run(
           duelId,
           category,
           difficulty,
           parsedStake,
+          playOnlyUsed,
           parsedStake * 2,
           userId,
           cleanGuestId,
@@ -829,6 +860,13 @@ gamesAndSocialRouter.post(
     const stake = Number(duel.stake_fcfa);
     const cfg = getFinancialConfig();
     if (stake > 0) {
+      if (!isRealMoneyRegulatoryReady(cfg)) {
+        res.status(403).json({
+          error:
+            'Les duels en argent réel FCFA sont désactivés en attente de validation réglementaire.',
+        });
+        return;
+      }
       const age = calculateAgeYears(String(user.birth_date ?? ''));
       if (age === null || age < cfg.minAge) {
         res.status(403).json({
@@ -840,20 +878,21 @@ gamesAndSocialRouter.post(
 
     try {
       runAtomic(() => {
+        let guestPlayOnlyUsed = 0;
         if (stake > 0) {
-          applyLedgerMovement({
+          const deducted = applyPlayWalletDeduction({
             userId,
-            type: 'BET_LOCK',
-            ledgerAmountFcfa: stake,
-            availableDelta: -stake,
-            lockedDelta: stake,
+            stakeFcfa: stake,
+            lockAvailable: true,
+            ledgerType: 'BET_LOCK',
             reference: duelId,
             metadata: { mode: 'DUEL_JOIN' },
           });
+          guestPlayOnlyUsed = deducted.playOnlyUsed;
         }
         db.prepare(
-          "UPDATE game_sessions SET guest_user_id = ?, status = 'EN_COURS' WHERE id = ?"
-        ).run(userId, duelId);
+          "UPDATE game_sessions SET guest_user_id = ?, guest_play_only_used_fcfa = ?, status = 'EN_COURS' WHERE id = ?"
+        ).run(userId, guestPlayOnlyUsed, duelId);
       });
     } catch (err) {
       res.status(400).json({
@@ -898,14 +937,16 @@ gamesAndSocialRouter.post(
     }
 
     const stake = Number(duel.stake_fcfa);
+    const hostPlayOnlyUsed = Math.max(0, Number(duel.play_only_used_fcfa ?? 0));
+    const hostAvailableUsed = Math.max(0, stake - hostPlayOnlyUsed);
     runAtomic(() => {
       if (stake > 0) {
-        applyLedgerMovement({
+        applyPlayWalletRefund({
           userId: String(duel.host_user_id),
-          type: 'BET_REFUND',
-          ledgerAmountFcfa: stake,
-          availableDelta: stake,
-          lockedDelta: -stake,
+          playOnlyUsed: hostPlayOnlyUsed,
+          availableUsed: hostAvailableUsed,
+          unlockAvailable: true,
+          ledgerType: 'BET_REFUND',
           reference: duelId,
           metadata: { reason: 'Duel refusé ou annulé' },
         });
@@ -997,24 +1038,29 @@ gamesAndSocialRouter.post(
         const pot = stake * 2;
         const now = new Date().toISOString();
 
+        const hPlayOnly = Math.max(0, Number(fresh.play_only_used_fcfa ?? 0));
+        const hAvail = Math.max(0, stake - hPlayOnly);
+        const gPlayOnly = Math.max(0, Number(fresh.guest_play_only_used_fcfa ?? 0));
+        const gAvail = Math.max(0, stake - gPlayOnly);
+
         if (hScore === gScore) {
-          // Match nul : restitution intégrale des mises
+          // Match nul : restitution intégrale des mises (avec préservation du solde Jeu uniquement)
           if (stake > 0) {
-            applyLedgerMovement({
+            applyPlayWalletRefund({
               userId: hId,
-              type: 'BET_REFUND',
-              ledgerAmountFcfa: stake,
-              availableDelta: stake,
-              lockedDelta: -stake,
+              playOnlyUsed: hPlayOnly,
+              availableUsed: hAvail,
+              unlockAvailable: true,
+              ledgerType: 'BET_REFUND',
               reference: duelId,
               metadata: { reason: 'Égalité en duel' },
             });
-            applyLedgerMovement({
+            applyPlayWalletRefund({
               userId: gId,
-              type: 'BET_REFUND',
-              ledgerAmountFcfa: stake,
-              availableDelta: stake,
-              lockedDelta: -stake,
+              playOnlyUsed: gPlayOnly,
+              availableUsed: gAvail,
+              unlockAvailable: true,
+              ledgerType: 'BET_REFUND',
               reference: duelId,
               metadata: { reason: 'Égalité en duel' },
             });
@@ -1022,6 +1068,8 @@ gamesAndSocialRouter.post(
         } else {
           winnerId = hScore > gScore ? hId : gId;
           const loserId = winnerId === hId ? gId : hId;
+          const winnerAvail = winnerId === hId ? hAvail : gAvail;
+          const loserAvail = loserId === hId ? hAvail : gAvail;
 
           if (stake > 0) {
             const { cappedProfit } = computeCappedWin(winnerId, stake);
@@ -1032,7 +1080,7 @@ gamesAndSocialRouter.post(
               type: 'BET_WIN',
               ledgerAmountFcfa: cappedProfit,
               availableDelta: totalPayout,
-              lockedDelta: -stake,
+              lockedDelta: -winnerAvail,
               reference: duelId,
               metadata: { duelPot: pot },
             });
@@ -1041,7 +1089,7 @@ gamesAndSocialRouter.post(
               type: 'BET_LOSS',
               ledgerAmountFcfa: stake,
               availableDelta: 0,
-              lockedDelta: -stake,
+              lockedDelta: -loserAvail,
               reference: duelId,
             });
             db.prepare(

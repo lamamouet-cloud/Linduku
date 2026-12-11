@@ -18,6 +18,7 @@ import {
 } from '../types/game';
 import { apiRequest } from '../utils/api';
 import { formatFcfa } from '../utils/phonetics';
+import { OperatorLogo } from './OperatorLogo';
 
 interface WithdrawPageProps {
   theme: ThemeConfig;
@@ -155,11 +156,36 @@ export function WithdrawPage({
           <span>Retour au portefeuille</span>
         </button>
 
-        <div className="font-mono-tabular text-sm">
-          Solde disponible : <strong>{formatFcfa(user.availableFcfa)}</strong> ·
-          Solde en attente : <strong>{formatFcfa(user.lockedFcfa)}</strong>
+        <div className="font-mono-tabular text-xs sm:text-sm flex flex-wrap items-center gap-x-3 gap-y-1">
+          <span>
+            Retirable : <strong>{formatFcfa(user.availableFcfa)}</strong>
+          </span>
+          {(user.playOnlyFcfa ?? 0) > 0 && (
+            <span className="text-amber-600 dark:text-amber-400">
+              Jeu uniquement (non retirable) :{' '}
+              <strong>{formatFcfa(user.playOnlyFcfa ?? 0)}</strong>
+            </span>
+          )}
+          <span>
+            En attente : <strong>{formatFcfa(user.lockedFcfa)}</strong>
+          </span>
         </div>
       </div>
+
+      {!config.regulatoryValidated && (
+        <div className="rounded-2xl border border-amber-500/40 bg-amber-500/10 p-4 sm:p-5 flex items-start gap-3">
+          <AlertTriangle
+            className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5"
+            aria-hidden="true"
+          />
+          <div className="text-xs sm:text-sm">
+            <strong>Validation réglementaire requise :</strong> les retraits en
+            argent réel sont temporairement verrouillés jusqu’à la confirmation
+            de l’agrément officiel par l’administration (Admin → Limites &amp;
+            Régulation).
+          </div>
+        </div>
+      )}
 
       {user.kycStatus !== 'VERIFIE' && (
         <div className="rounded-2xl border border-amber-500/40 bg-amber-500/10 p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -235,25 +261,56 @@ export function WithdrawPage({
                 </div>
               </div>
 
+              <div className="space-y-2">
+                <span className="block text-sm font-semibold">
+                  Opérateur Mobile Money
+                </span>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                  {enabledOps.map((op) => {
+                    const selected = operator === op.name;
+                    return (
+                      <button
+                        key={op.id}
+                        type="button"
+                        onClick={() => setOperator(op.name as MobileMoneyProvider)}
+                        className={`flex items-center gap-2 rounded-xl border p-2.5 text-left cursor-pointer min-h-[48px] transition-colors ${
+                          selected
+                            ? `${theme.accentSoftClass} border-2`
+                            : theme.buttonSecondaryClass
+                        }`}
+                      >
+                        <OperatorLogo operator={op.name} size="sm" />
+                        <span className="text-xs font-bold leading-tight truncate">
+                          {op.name}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div className="space-y-1.5">
                   <label htmlFor="wdr-op" className="block text-sm font-semibold">
-                    Opérateur
+                    Opérateur sélectionné
                   </label>
-                  <select
-                    id="wdr-op"
-                    value={operator}
-                    onChange={(e) =>
-                      setOperator(e.target.value as MobileMoneyProvider)
-                    }
-                    className={`w-full rounded-xl border px-4 py-3 text-base cursor-pointer ${theme.inputClass}`}
-                  >
-                    {enabledOps.map((op) => (
-                      <option key={op.id} value={op.name}>
-                        {op.name}
-                      </option>
-                    ))}
-                  </select>
+                  <div className="flex items-center gap-2">
+                    <OperatorLogo operator={operator} size="md" />
+                    <select
+                      id="wdr-op"
+                      value={operator}
+                      onChange={(e) =>
+                        setOperator(e.target.value as MobileMoneyProvider)
+                      }
+                      className={`w-full rounded-xl border px-4 py-3 text-base cursor-pointer ${theme.inputClass}`}
+                    >
+                      {enabledOps.map((op) => (
+                        <option key={op.id} value={op.name}>
+                          {op.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
                 </div>
 
                 <div className="space-y-1.5">
@@ -424,9 +481,12 @@ export function WithdrawPage({
                         {badge.label}
                       </span>
                     </div>
-                    <div className="text-xs flex flex-wrap justify-between gap-1">
-                      <span>
-                        {w.operator} · {w.phoneNumber}
+                    <div className="text-xs flex flex-wrap items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5">
+                        <OperatorLogo operator={w.operator} size="sm" />
+                        <span>
+                          {w.operator} · {w.phoneNumber}
+                        </span>
                       </span>
                       <span className="font-mono-tabular">{w.reference}</span>
                     </div>
@@ -450,7 +510,7 @@ export function WithdrawPage({
 
       {confirmationModalMsg && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#090D16] p-4"
           role="dialog"
           aria-modal="true"
         >

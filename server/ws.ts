@@ -2,7 +2,27 @@ import type { Server as HttpServer } from 'node:http';
 import { WebSocket, WebSocketServer } from 'ws';
 import { getUserByToken } from './security.ts';
 
+interface ConnectedSocketMeta {
+  userId: string;
+  username: string;
+  avatarUrl: string | null;
+  connectedAt: string;
+}
+
 const userSockets = new Map<string, Set<WebSocket>>();
+const userMetaMap = new Map<string, ConnectedSocketMeta>();
+
+export function getOnlineUsersSummary(): {
+  count: number;
+  users: Array<{ userId: string; username: string; avatarUrl: string | null }>;
+} {
+  const list = Array.from(userMetaMap.values()).map((u) => ({
+    userId: u.userId,
+    username: u.username,
+    avatarUrl: u.avatarUrl,
+  }));
+  return { count: list.length, users: list };
+}
 
 export function initWebSocketServer(server: HttpServer): void {
   const wss = new WebSocketServer({ server, path: '/ws' });
@@ -45,13 +65,25 @@ export function initWebSocketServer(server: HttpServer): void {
       userSockets.set(userId, new Set());
     }
     userSockets.get(userId)!.add(ws);
+    userMetaMap.set(userId, {
+      userId,
+      username: String(user.username),
+      avatarUrl: user.avatar_url ? String(user.avatar_url) : null,
+      connectedAt: new Date().toISOString(),
+    });
 
     ws.send(
       JSON.stringify({
         event: 'ws:connected',
-        payload: { userId, username: String(user.username) },
+        payload: {
+          userId,
+          username: String(user.username),
+          online: getOnlineUsersSummary(),
+        },
       })
     );
+
+    pushRealtimeEvent('ALL', 'chat:presence', getOnlineUsersSummary());
 
     ws.on('close', () => {
       const set = userSockets.get(userId);
@@ -59,6 +91,8 @@ export function initWebSocketServer(server: HttpServer): void {
         set.delete(ws);
         if (set.size === 0) {
           userSockets.delete(userId);
+          userMetaMap.delete(userId);
+          pushRealtimeEvent('ALL', 'chat:presence', getOnlineUsersSummary());
         }
       }
     });
@@ -70,9 +104,19 @@ export function pushRealtimeEvent(
   event: string,
   payload: unknown
 ): void {
+  const serialized = JSON.stringify({ event, payload });
+  if (userId === 'ALL') {
+    for (const set of userSockets.values()) {
+      for (const ws of set) {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(serialized);
+        }
+      }
+    }
+    return;
+  }
   const set = userSockets.get(userId);
   if (!set) return;
-  const serialized = JSON.stringify({ event, payload });
   for (const ws of set) {
     if (ws.readyState === WebSocket.OPEN) {
       ws.send(serialized);

@@ -17,6 +17,7 @@ import {
 } from '../types/game';
 import { apiRequest } from '../utils/api';
 import { formatFcfa } from '../utils/phonetics';
+import { OperatorLogo } from './OperatorLogo';
 
 interface WalletDepositModalProps {
   theme: ThemeConfig;
@@ -241,7 +242,7 @@ export function WalletDepositModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 backdrop-blur-sm p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-[#090D16] p-4"
       role="dialog"
       aria-modal="true"
       aria-labelledby="deposit-modal-title"
@@ -305,8 +306,9 @@ export function WalletDepositModal({
 
               <dl className="grid grid-cols-2 gap-y-1.5 text-sm">
                 <dt className={theme.textSecondaryClass}>Opérateur</dt>
-                <dd className="font-semibold text-right">
-                  {activeDeposit.deposit.operator}
+                <dd className="font-semibold flex items-center justify-end gap-2">
+                  <OperatorLogo operator={activeDeposit.deposit.operator} size="sm" />
+                  <span>{activeDeposit.deposit.operator}</span>
                 </dd>
                 <dt className={theme.textSecondaryClass}>Montant à payer</dt>
                 <dd className="font-mono-tabular text-base font-extrabold text-right">
@@ -490,8 +492,10 @@ export function WalletDepositModal({
                   setTab('NEW');
                   setError(null);
                 }}
-                className={`py-2 rounded-lg text-xs font-bold cursor-pointer ${
-                  tab === 'NEW' ? theme.accentBgClass : 'opacity-75'
+                className={`py-2.5 px-2 rounded-lg text-xs font-bold cursor-pointer min-h-[38px] transition-colors ${
+                  tab === 'NEW'
+                    ? `${theme.accentBgClass} shadow-sm`
+                    : `${theme.textPrimaryClass} hover:bg-current/10`
                 }`}
               >
                 Nouveau dépôt
@@ -502,8 +506,10 @@ export function WalletDepositModal({
                   setTab('LOOKUP');
                   setError(null);
                 }}
-                className={`py-2 rounded-lg text-xs font-bold cursor-pointer ${
-                  tab === 'LOOKUP' ? theme.accentBgClass : 'opacity-75'
+                className={`py-2.5 px-2 rounded-lg text-xs font-bold cursor-pointer min-h-[38px] transition-colors ${
+                  tab === 'LOOKUP'
+                    ? `${theme.accentBgClass} shadow-sm`
+                    : `${theme.textPrimaryClass} hover:bg-current/10`
                 }`}
               >
                 Retrouver ma transaction
@@ -562,21 +568,24 @@ export function WalletDepositModal({
                           key={op.id}
                           type="button"
                           onClick={() => setOperator(op.name)}
-                          className={`rounded-xl border p-3 text-left transition-colors cursor-pointer min-h-[58px] ${
+                          className={`rounded-xl border p-3 text-left transition-colors cursor-pointer min-h-[60px] flex items-center gap-2.5 ${
                             selected
                               ? `${theme.accentSoftClass} border-2`
                               : theme.buttonSecondaryClass
                           }`}
                         >
-                          <div className="font-display text-sm font-bold">
-                            {op.name}
-                          </div>
-                          <div className="text-[11px] opacity-75 mt-0.5 truncate">
-                            {op.name === 'Wave'
-                              ? 'Lien officiel Wave CI'
-                              : op.name === 'Orange Money'
-                                ? 'N° 0712629007'
-                                : op.ussdCode}
+                          <OperatorLogo operator={op.name} size="md" />
+                          <div className="min-w-0">
+                            <div className="font-display text-sm font-bold truncate">
+                              {op.name}
+                            </div>
+                            <div className="text-[11px] opacity-75 mt-0.5 truncate">
+                              {op.name === 'Wave'
+                                ? 'Lien officiel Wave CI'
+                                : op.name === 'Orange Money'
+                                  ? 'N° 0712629007'
+                                  : op.ussdCode}
+                            </div>
                           </div>
                         </button>
                       );
